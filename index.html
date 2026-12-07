@@ -549,14 +549,18 @@ function start() {
   /* ---------------- 手势（点按钮后才开摄像头，失败就回落到点按） ---------------- */
   /* 启动全程约 8 秒超时：CDN 慢、权限弹框没人点、浏览器不支持，都会一直卡在“正在开启摄像头…”；
      超时或任何一步失败都回落到点按，按钮复位、能再点。attempt 序号防止超时的那次尝试晚到成功后又把状态翻回去。
-     注意：8 秒超时只管到摄像头打开；MediaPipe 模型文件（约 8.4MB）是第一次识别时才从 CDN
+     注意：8 秒超时只管到摄像头打开；MediaPipe 模型文件（约 12.4MB）是第一次识别时才从 CDN
      懒加载的，网速慢时摄像头画面出来了、模型还在下，onResults 一直不回调。首次识别看门狗
      （watchTimer，每 10 秒查一次）就是补这个缺口：模型没好就提示等一等，模型好了没看到
-     手就提示把手放进画面中央；一旦识别到手就停，不再打扰。 */
+     手就提示把手放进画面中央；一旦识别到手就停，不再打扰。
+     预热（startWarmup，页面加载后约 2 秒开始）：后台先把脚本和模型都下好、调 initialize()
+     再喂一张小空白图做一次 send，把 wasm 编译也提前消化掉；点“手势”时直接复用预热好的
+     Hands 实例，秒进识别。预热全程不碰摄像头；预热失败不影响其它功能，点“手势”时再现下。 */
   var gestureOn = false, gestureBusy = false, gestureAttempt = 0, gestureTimer = null;
   var watchTimer = null, resultsSeen = false, handSeen = false;
-  function gestureFail(id) {
+  function gestureFail(id, msg) {
     if (id !== gestureAttempt) return; // 已是过期的一次尝试，不动状态
+    gestureAttempt++; // 作废这次尝试：之后才到的晚到回调（脚本下完、预热完成、摄像头刚开）都认不出这个 id，不会再把状态翻回去
     clearTimeout(gestureTimer); gestureTimer = null;
     clearInterval(watchTimer); watchTimer = null;
     gestureBusy = false; gestureOn = false;
@@ -565,38 +569,73 @@ function start() {
     if (v && v.srcObject) v.srcObject.getTracks().forEach(function (t) { t.stop(); });
     document.getElementById("cam").style.display = "none";
     document.getElementById("btnGesture").textContent = "🖐️ 手势";
-    toast("手势打不开，用点按也能玩");
+    toast(msg || "手势打不开，用点按也能玩");
   }
   document.getElementById("btnGesture").addEventListener("click", function () {
     if (gestureOn) { stopGesture(); return; }
     if (gestureBusy) return;
     gestureBusy = true;
     var id = ++gestureAttempt;
-    toast("正在开启摄像头…");
-    gestureTimer = setTimeout(function () { gestureFail(id); }, 8000);
+    if (warmState === "ready" && warmHands) {
+      toast("正在开启摄像头…");
+      gestureTimer = setTimeout(function () { gestureFail(id); }, 8000);
+      initGesture(id, warmHands); // 预热已完成：脚本和模型都下好了，直接开摄像头
+    } else if (warmState === "loading" && warmPromise) {
+      // 预热还在下：等它。慢网下模型本来就要几分钟，8 秒超时不适用，改成 60 秒兜底；
+      // 60 秒还没好就先放用户走（预热在后台继续，下次点直接用），不等到天荒地老。
+      toast("模型还在下载，稍等一下…");
+      document.getElementById("btnGesture").textContent = "⏳ 模型下载中…";
+      var waitTimer = setTimeout(function () {
+        if (id !== gestureAttempt) return;
+        gestureFail(id, "模型下载有点慢，稍后再点手势试试");
+      }, 60000);
+      warmPromise.then(function () {
+        clearTimeout(waitTimer);
+        if (id !== gestureAttempt) return; // 已超时回落，这次作废
+        toast("正在开启摄像头…");
+        gestureTimer = setTimeout(function () { gestureFail(id); }, 8000);
+        if (warmState === "ready" && warmHands) initGesture(id, warmHands);
+        else coldStart(id);
+      });
+    } else {
+      toast("正在开启摄像头…");
+      gestureTimer = setTimeout(function () { gestureFail(id); }, 8000);
+      clearTimeout(warmTimer); // 用户点得比预热还早：取消还没开始的预热，现下流程自己会建实例，避免两边并行下两份模型
+      coldStart(id);
+    }
+  });
+  // 没预热成（断网、CDN 够不到、用户点得比预热还早又失败了）：按原流程现下
+  function coldStart(id) {
+    if (id !== gestureAttempt) return; // 已超时回落，这次作废
     loadScript("https://cdn.jsdelivr.net/npm/@mediapipe/hands@0.4.1675469240/hands.js")
       .then(function () { return loadScript("https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils@0.3.1675466862/camera_utils.js"); })
       .then(function () { initGesture(id); })
       .catch(function () { gestureFail(id); }); // 手势组件打不开就回落提示，点按照常能玩
-  });
+  }
   function loadScript(src) {
+    if (loadedScripts[src]) return Promise.resolve(); // 同一个脚本只加载一次（预热和现下共用）
     return new Promise(function (resolve, reject) {
       var s = document.createElement("script");
-      s.src = src; s.onload = resolve; s.onerror = reject;
+      s.src = src; s.onload = function () { loadedScripts[src] = true; resolve(); }; s.onerror = reject;
       document.head.appendChild(s);
     });
   }
+  var loadedScripts = {};
   var camObj = null;
-  function initGesture(id) {
+  function initGesture(id, warmed) {
     var video = document.getElementById("camVideo");
     if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
       gestureFail(id); return;
     }
-    var hands = new Hands({ locateFile: function (f) {
+    // warmed：预热好的 Hands 实例（脚本、模型、wasm 编译都已就绪），直接复用；
+    // 没传就是现下流程，新建一个。
+    var hands = warmed || new Hands({ locateFile: function (f) {
       return "https://cdn.jsdelivr.net/npm/@mediapipe/hands@0.4.1675469240/" + f;
     }});
-    hands.setOptions({ maxNumHands: 1, modelComplexity: 0,
-      minDetectionConfidence: 0.6, minTrackingConfidence: 0.5 });
+    if (!warmed) {
+      hands.setOptions({ maxNumHands: 1, modelComplexity: 0,
+        minDetectionConfidence: 0.6, minTrackingConfidence: 0.5 });
+    }
     var lastGesture = "", sameCount = 0;
     hands.onResults(function (res) {
       resultsSeen = true; // 模型已加载好、开始出结果（哪怕这一帧没手）
@@ -640,6 +679,7 @@ function start() {
         }
         clearTimeout(gestureTimer); gestureTimer = null;
         gestureOn = true; gestureBusy = false;
+        warmHands = hands; warmState = "ready"; // 这次现下的实例也留着：下次点“手势”直接复用，不用重新下模型
         document.getElementById("cam").style.display = "block";
         document.getElementById("btnGesture").textContent = "🖐️ 关手势";
         toast("手势已开启：张开手掌绽放，握拳收回，捏合换主题");
@@ -672,6 +712,42 @@ function start() {
     document.getElementById("cam").style.display = "none";
     document.getElementById("btnGesture").textContent = "🖐️ 手势";
   }
+  /* ---------------- 手势预热：页面打开后约 2 秒，后台把模型下好 ---------------- */
+  /* 实测结论（2026-12-07，无头浏览器，本地镜像）：hands.initialize() 会把三个模型文件
+     全下下来——wasm 6.0MB、关键点模型 2.1MB、手掌检测 4.3MB，共约 12.4MB，initialize()
+     resolve 时已全部请求完，之后第一次 send 不再发模型请求。再喂一张 64x48 空白图做一次
+     send，能把 wasm 编译/首次推理的耗时也提前消化掉（本机实测：不暖 send 首次约 15 秒，
+     暖过之后再 send 约 5 秒——剩余是 SwiftShader 软渲染的推理耗时，真机上快得多）。
+     全程不碰摄像头、不弹权限；预热失败（断网、CDN 够不到）就当没预热过，点“手势”时走
+     coldStart 现下、看门狗照常提示。预热好的实例一直留着，关了手势再开也能复用。 */
+  var warmHands = null, warmState = "idle", warmPromise = null; // idle | loading | ready | failed
+  function startWarmup() {
+    if (warmState !== "idle") return warmPromise;
+    warmState = "loading";
+    warmPromise = loadScript("https://cdn.jsdelivr.net/npm/@mediapipe/hands@0.4.1675469240/hands.js")
+      .then(function () { return loadScript("https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils@0.3.1675466862/camera_utils.js"); })
+      .then(function () {
+        var h = new Hands({ locateFile: function (f) {
+          return "https://cdn.jsdelivr.net/npm/@mediapipe/hands@0.4.1675469240/" + f;
+        }});
+        h.setOptions({ maxNumHands: 1, modelComplexity: 0,
+          minDetectionConfidence: 0.6, minTrackingConfidence: 0.5 });
+        h.onResults(function () {}); // 暖 send 的回调占位；点“手势”时 initGesture 会换成真正的
+        warmHands = h;
+        return h.initialize(); // 下全三个模型文件（实测结论见上）
+      })
+      .then(function () {
+        var cv = document.createElement("canvas"); // 暖 send：空白小图，消化 wasm 编译/首次推理
+        cv.width = 64; cv.height = 48;
+        return warmHands.send({ image: cv });
+      })
+      .then(function () { warmState = "ready"; return warmHands; })
+      .catch(function () { warmState = "failed"; warmHands = null; return null; }); // 预热失败就当没预热过（resolve，不抛错，避免未处理 rejection）
+    return warmPromise;
+  }
+  // 页面加载后约 2 秒开始预热（树已经渲染出来了，首屏不受影响）
+  var warmTimer = setTimeout(startWarmup, 2000);
+  window.__warmState = function () { return warmState; }; // 调试/验证用：查预热状态
   /* 手指伸直判定：指尖比指根更靠上（画面坐标 y 更小） */
   function fingerUp(lm, tip, pip) { return lm[tip].y < lm[pip].y - 0.02; }
   function detectGesture(lm) {
