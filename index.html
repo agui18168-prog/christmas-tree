@@ -35,11 +35,11 @@
   #toast { position:fixed; left:50%; top:44%; transform:translate(-50%,-50%); z-index:6;
     background:rgba(0,0,0,.72); color:#fff; font-size:14px; padding:10px 18px;
     border-radius:999px; display:none; pointer-events:none; white-space:nowrap; }
-  #cam { position:fixed; right:10px; bottom:96px; width:104px; height:78px; z-index:5;
+  #cam { position:fixed; right:10px; bottom:96px; width:148px; height:111px; z-index:5;
     border:2px solid rgba(255,255,255,.6); border-radius:12px; overflow:hidden;
     display:none; background:#000; }
   #cam video { width:100%; height:100%; object-fit:cover; transform:scaleX(-1); }
-  #cam .tag { position:absolute; left:0; right:0; bottom:0; font-size:11px; color:#fff;
+  #cam .tag { position:absolute; left:0; right:0; bottom:0; font-size:12px; color:#fff;
     background:rgba(0,0,0,.55); text-align:center; padding:2px 0; }
   #fallback { position:fixed; inset:0; z-index:9; display:none; align-items:center;
     justify-content:center; text-align:center; color:#fff; padding:30px; font-size:16px;
@@ -548,11 +548,17 @@ function start() {
 
   /* ---------------- 手势（点按钮后才开摄像头，失败就回落到点按） ---------------- */
   /* 启动全程约 8 秒超时：CDN 慢、权限弹框没人点、浏览器不支持，都会一直卡在“正在开启摄像头…”；
-     超时或任何一步失败都回落到点按，按钮复位、能再点。attempt 序号防止超时的那次尝试晚到成功后又把状态翻回去。 */
+     超时或任何一步失败都回落到点按，按钮复位、能再点。attempt 序号防止超时的那次尝试晚到成功后又把状态翻回去。
+     注意：8 秒超时只管到摄像头打开；MediaPipe 模型文件（约 8.4MB）是第一次识别时才从 CDN
+     懒加载的，网速慢时摄像头画面出来了、模型还在下，onResults 一直不回调。首次识别看门狗
+     （watchTimer，每 10 秒查一次）就是补这个缺口：模型没好就提示等一等，模型好了没看到
+     手就提示把手放进画面中央；一旦识别到手就停，不再打扰。 */
   var gestureOn = false, gestureBusy = false, gestureAttempt = 0, gestureTimer = null;
+  var watchTimer = null, resultsSeen = false, handSeen = false;
   function gestureFail(id) {
     if (id !== gestureAttempt) return; // 已是过期的一次尝试，不动状态
     clearTimeout(gestureTimer); gestureTimer = null;
+    clearInterval(watchTimer); watchTimer = null;
     gestureBusy = false; gestureOn = false;
     try { if (camObj) camObj.stop(); } catch (e) {}
     var v = document.getElementById("camVideo");
@@ -593,7 +599,13 @@ function start() {
       minDetectionConfidence: 0.6, minTrackingConfidence: 0.5 });
     var lastGesture = "", sameCount = 0;
     hands.onResults(function (res) {
-      var g = detectGesture(res.multiHandLandmarks && res.multiHandLandmarks[0]);
+      resultsSeen = true; // 模型已加载好、开始出结果（哪怕这一帧没手）
+      var lm = res.multiHandLandmarks && res.multiHandLandmarks[0];
+      if (lm) {
+        handSeen = true; // 第一次看到手：看门狗可以停了
+        clearInterval(watchTimer); watchTimer = null;
+      }
+      var g = detectGesture(lm);
       document.getElementById("camTag").textContent = g ? ("识别到：" + g) : "把手放进画面";
       if (!g) { sameCount = 0; return; }
       if (g === lastGesture) { sameCount++; } else { lastGesture = g; sameCount = 1; }
@@ -604,7 +616,19 @@ function start() {
         sameCount = 0;
       }
     });
-    var cam = new Camera(video, { onFrame: function () { hands.send({ image: video }); },
+    /* 关键：onFrame 必须 return send 的 promise，让 Camera 等这一帧处理完再发下一帧。
+       不 return 的话，Camera 每帧都发，初始化期间几十个 send 并发，模型加载会互相干扰、
+       永远初始化不完（实测：onResults 永不回调）。catch 保证某帧失败也不会停住循环。
+       失败退避：模型下不下来时每帧重试会刷屏（每帧一次失败的网络请求），失败后等 2 秒再试。 */
+    var lastSendFail = 0;
+    var cam = new Camera(video, { onFrame: function () {
+      var now = Date.now();
+      if (lastSendFail && now - lastSendFail < 2000) {
+        var wait = 2000 - (now - lastSendFail);
+        return new Promise(function (res) { setTimeout(res, wait); });
+      }
+      return hands.send({ image: video }).catch(function () { lastSendFail = Date.now(); });
+    },
       width: 320, height: 240 });
     camObj = cam;
     cam.start()
@@ -619,12 +643,29 @@ function start() {
         document.getElementById("cam").style.display = "block";
         document.getElementById("btnGesture").textContent = "🖐️ 关手势";
         toast("手势已开启：张开手掌绽放，握拳收回，捏合换主题");
+        // 首次识别看门狗：模型还没下完时 onResults 一直不回调；每 10 秒查一次状态给提示
+        resultsSeen = false; handSeen = false;
+        clearInterval(watchTimer);
+        watchTimer = setInterval(function () { gestureWatch(id); }, 10000);
       })
       .catch(function () { gestureFail(id); });
+  }
+  /* 首次识别看门狗：摄像头开着、但还没识别到手时，每 10 秒给一句显眼提示 */
+  function gestureWatch(id) {
+    if (id !== gestureAttempt || !gestureOn) { clearInterval(watchTimer); watchTimer = null; return; }
+    if (handSeen) { clearInterval(watchTimer); watchTimer = null; return; }
+    if (!resultsSeen) {
+      document.getElementById("camTag").textContent = "模型加载中…";
+      toast("模型还在加载，稍等一下；一直不行就用点按");
+    } else {
+      document.getElementById("camTag").textContent = "把手放进画面";
+      toast("还没看到手：把手放进画面中央、光线亮一点");
+    }
   }
   function stopGesture() {
     gestureOn = false;
     clearTimeout(gestureTimer); gestureTimer = null;
+    clearInterval(watchTimer); watchTimer = null;
     try { if (camObj) camObj.stop(); } catch (e) {}
     var v = document.getElementById("camVideo");
     if (v.srcObject) v.srcObject.getTracks().forEach(function (t) { t.stop(); });
